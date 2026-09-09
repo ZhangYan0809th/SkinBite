@@ -1,0 +1,147 @@
+# 美国 runner → OSS 上海：调用 scripts/oss_upload.py 上传测速
+#
+# 触发方式：workflow_dispatch（网页手动触发）
+#   在 GitHub 仓库 Actions 页选择本 workflow → Run workflow：
+#     1) oss_credentials_json：粘贴完整的 OSS STS 凭证 JSON（就是你每次拿到的那一大段）
+#     2) file_size_mb：runner 上生成的测试文件大小（默认 94，用于对齐本地那次 94MB 上传）
+#     3) file_ext：测试文件扩展名（默认 mp4）
+#
+# 安全：
+#   - 凭证只写入 $RUNNER_TEMP（不在仓库工作区内），运行结束即删除；
+#   - accessKeyId / accessKeySecret / securityToken 全部 add-mask，绝不 echo 到日志；
+#   - 绝不使用长期 AK，绝不让凭证进入 git 历史。
+#   - 注意：workflow_dispatch 的输入会保存在本次 run 的事件元数据里，
+#     仓库有读权限者可见；建议测试后删除对应 run，并保持仓库 private。
+
+name: OSS Upload from US Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      oss_credentials_json:
+        description: '完整的 OSS STS 凭证 JSON（含 bucket/endpoint/uploadPrefix/url/stsToken）'
+        required: true
+        type: string
+      file_size_mb:
+        description: '在 runner 生成的测试文件大小(MB)，美国IP→OSS上海上传测速'
+        required: false
+        default: '94'
+        type: string
+      file_ext:
+        description: '测试文件扩展名'
+        required: false
+        default: 'mp4'
+        type: choice
+        options:
+          - mp4
+          - mov
+          - webm
+          - m4v
+          - mkv
+
+permissions:
+  contents: read
+
+jobs:
+  us-upload:
+    name: US runner upload via oss_upload.py
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---------- 步骤1：记录口径（出口 IP / UTC / runner） ----------
+      - name: 1. 记录口径（出口 IP / UTC / runner）
+        run: |
+          EGRESS_IP=$(curl -s --max-time 10 ifconfig.me || echo "unknown")
+          NOW_UTC=$(date -u '+%Y-%m-%d %H:%M:%S')
+          echo "出口 IP: ${EGRESS_IP}"
+          echo "UTC 时间: ${NOW_UTC}"
+          echo "runner: ${RUNNER_NAME} / ${ImageOS} ${ImageVersion} / ${RUNNER_ARCH}"
+          {
+            echo "## 测试口径"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 出口 IP | \`${EGRESS_IP}\` |"
+            echo "| UTC 时间 | ${NOW_UTC} |"
+            echo "| runner | ${RUNNER_NAME} / ${ImageOS} ${ImageVersion} |"
+            echo "| 上传实现 | scripts/oss_upload.py（oss2 SDK，单次 PutObject） |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- 步骤2：解析、掩码并落地凭证到 runner 临时目录 ----------
+      - name: 2. 解析 STS 凭证（掩码 + 时效自检）
+        env:
+          CREDS_JSON: ${{ github.event.inputs.oss_credentials_json }}
+        run: |
+          set -euo pipefail
+          # 结构校验
+          jq -e '.bucket and .endpoint and .uploadPrefix and .stsToken.accessKeyId and .stsToken.accessKeySecret and .stsToken.securityToken' \
+            <<<"$CREDS_JSON" > /dev/null \
+            || { echo "::error::凭证 JSON 缺少必要字段（bucket/endpoint/uploadPrefix/stsToken.*）"; exit 1; }
+
+          # 敏感字段立即掩码，防任何意外输出泄露
+          for F in .stsToken.accessKeyId .stsToken.accessKeySecret .stsToken.securityToken; do
+            V=$(jq -r "$F" <<<"$CREDS_JSON")
+            echo "::add-mask::$V"
+          done
+
+          # STS 时效自检（防 runner 排队期间已过期）
+          EXP=$(jq -r '.stsToken.expiration // empty' <<<"$CREDS_JSON")
+          if [ -n "$EXP" ]; then
+            EXP_EPOCH=$(date -u -d "$EXP" +%s 2>/dev/null || echo 0)
+            NOW_EPOCH=$(date -u +%s)
+            if [ "$NOW_EPOCH" -ge "$EXP_EPOCH" ]; then
+              echo "::error::STS 凭证已过期（expiration=${EXP}），请用新鲜凭证重新触发"
+              exit 1
+            fi
+            echo "STS 剩余有效期: $(( (EXP_EPOCH - NOW_EPOCH) / 60 )) 分钟"
+          fi
+
+          # 写入 runner 临时目录（不在仓库工作区内）
+          printf '%s' "$CREDS_JSON" > "$RUNNER_TEMP/oss_creds.json"
+          echo "bucket: $(jq -r .bucket <<<"$CREDS_JSON")"
+          echo "uploadPrefix: $(jq -r .uploadPrefix <<<"$CREDS_JSON")"
+
+      # ---------- 步骤3：安装 oss2 SDK ----------
+      - name: 3. 安装 oss2
+        run: |
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet oss2
+          python3 -c "import oss2; print('oss2', oss2.__version__)"
+
+      # ---------- 步骤4：生成测试文件（美国 runner 本地） ----------
+      - name: 4. 生成测试文件
+        env:
+          SIZE_MB: ${{ github.event.inputs.file_size_mb }}
+          EXT: ${{ github.event.inputs.file_ext }}
+        run: |
+          set -euo pipefail
+          SIZE_MB="${SIZE_MB:-94}"
+          EXT="${EXT:-mp4}"
+          # 输入校验（二次防御）：SIZE_MB 必须正整数；EXT 限定白名单
+          [[ "$SIZE_MB" =~ ^[0-9]+$ ]] && [ "$SIZE_MB" -ge 1 ] || { echo "::error::file_size_mb 必须是正整数"; exit 1; }
+          case "$EXT" in mp4|mov|webm|m4v|mkv) ;; *) echo "::error::非法扩展名: $EXT"; exit 1;; esac
+          TS=$(date -u +%Y%m%dT%H%M%SZ)
+          TEST_FILE="$RUNNER_TEMP/us_upload_${TS}_${SIZE_MB}MB.${EXT}"
+          echo "生成 ${SIZE_MB}MB 测试文件: ${TEST_FILE}"
+          dd if=/dev/urandom of="$TEST_FILE" bs=1M count="$SIZE_MB" status=none
+          ls -la "$TEST_FILE"
+          echo "TEST_FILE=$TEST_FILE" >> "$GITHUB_ENV"
+
+      # ---------- 步骤5：执行上传（美国 IP → OSS 上海） ----------
+      - name: 5. 执行上传（scripts/oss_upload.py）
+        run: |
+          set -euo pipefail
+          python3 scripts/oss_upload.py \
+            --file "$TEST_FILE" \
+            --credentials "$RUNNER_TEMP/oss_creds.json"
+
+      # ---------- 步骤6：清理凭证与测试文件 ----------
+      - name: 6. 清理临时凭证 / 测试文件
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/oss_creds.json" 2>/dev/null || true
+          rm -f "$TEST_FILE" 2>/dev/null || true
+          echo "已清理临时凭证与测试文件"

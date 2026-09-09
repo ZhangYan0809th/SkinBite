@@ -1,0 +1,14 @@
+# OSS STS 临时凭证（含密钥，切勿提交入库）
+scripts/.oss_credentials.json
+
+# 本地上传测试用的大视频文件（体积大，勿入库）
+/123_1920x1080_24fps_2m4s_94mb_H265_SDR.mov
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
