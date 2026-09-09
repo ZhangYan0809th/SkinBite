@@ -1,0 +1,205 @@
+# OSS 跨境上传测速 workflow（美国 runner → OSS 上海）
+# 设计规范见：lingji_post_production_test/api-gateway-demo-sign-php/docs/oss-upload-speed-test-spec.md
+#
+# 双模式（spec §5.1）：
+#   - workflow_dispatch   无凭证基线：OSS 域名 DNS/TCP/TLS 握手耗时与 RTT（Phase 1）
+#   - repository_dispatch 完整测速：OSS PutObject 上传（凭证由本地脚本经 client_payload 携带，Phase 2）
+#
+# 安全（spec §10）：本仓库仅含本文件（D2 隔离红线）；凭证字段全部 add-mask，
+# 绝不 echo 到日志，绝不使用长期 AK。
+
+name: OSS Upload Speed Test
+
+on:
+  workflow_dispatch: {}
+  repository_dispatch:
+    types: [oss-speed-test]
+
+permissions: {}
+
+jobs:
+  speed-test:
+    name: US runner to OSS Shanghai upload speed test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # ---------- spec 5.2 步骤1：口径记录（D8） ----------
+      - name: 1. 记录口径（出口 IP / UTC 时间 / runner）
+        run: |
+          EGRESS_IP=$(curl -s --max-time 10 ifconfig.me || echo "unknown")
+          NOW_UTC=$(date -u '+%Y-%m-%d %H:%M:%S')
+          echo "出口 IP: ${EGRESS_IP}"
+          echo "UTC 时间: ${NOW_UTC}"
+          echo "runner: ${RUNNER_NAME} / ${ImageOS} ${ImageVersion}"
+          echo "触发方式: ${GITHUB_EVENT_NAME}"
+          {
+            echo "## 测试口径（spec §2）"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 出口 IP | \`${EGRESS_IP}\` |"
+            echo "| UTC 时间 | ${NOW_UTC} |"
+            echo "| runner | ${RUNNER_NAME} / ${ImageOS} ${ImageVersion} |"
+            echo "| 触发方式 | ${GITHUB_EVENT_NAME} |"
+            echo "| 口径说明 | 美国机房口径（Azure → OSS 上海骨干链路），非家庭宽带用户 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- spec 5.2 步骤2：基线测量（两种模式均执行） ----------
+      - name: 2. 基线测量（DNS / TCP / TLS / RTT）
+        run: |
+          HOST="oss-cn-shanghai.aliyuncs.com"
+          echo "--- ping ${HOST}（RTT / 丢包） ---"
+          PING_OUT=$(ping -c 10 "${HOST}" 2>&1 || true)
+          echo "${PING_OUT}"
+
+          echo "--- 无凭证 HTTPS 探测（预期 403，仅取握手耗时；spec §5.2） ---"
+          BASELINE=$(curl -sS -o /dev/null --connect-timeout 30 --max-time 60 \
+            -w '%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{http_code}' \
+            "https://${HOST}/") || true
+          T_DNS=$(echo "${BASELINE}" | awk '{print $1}')
+          T_TCP=$(echo "${BASELINE}" | awk '{print $2}')
+          T_TLS=$(echo "${BASELINE}" | awk '{print $3}')
+          T_TTFB=$(echo "${BASELINE}" | awk '{print $4}')
+          BASE_HTTP=$(echo "${BASELINE}" | awk '{print $5}')
+          echo "DNS解析=${T_DNS}s  TCP建连=${T_TCP}s  TLS完成=${T_TLS}s  首字节=${T_TTFB}s  HTTP=${BASE_HTTP}"
+
+          {
+            echo "## 连通性基线"
+            echo ""
+            echo "| 指标 | 值 |"
+            echo "| --- | --- |"
+            echo "| DNS 解析 | ${T_DNS}s |"
+            echo "| TCP 建连（≈1×RTT） | ${T_TCP}s |"
+            echo "| TLS 完成 | ${T_TLS}s |"
+            echo "| 首字节 | ${T_TTFB}s |"
+            echo "| 无凭证探测 HTTP | ${BASE_HTTP}（403 为预期） |"
+            echo ""
+            echo "ping 详情："
+            echo ""
+            echo '```'
+            echo "${PING_OUT}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- spec 5.2 步骤3：解析凭证（仅测速模式） ----------
+      - name: 3. 解析 STS 凭证（仅 repository_dispatch）
+        if: github.event_name == 'repository_dispatch'
+        env:
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        run: |
+          # 结构校验（spec §7.2 的 dispatch body）
+          jq -e '.bucket and .uploadPrefix and .stsToken.accessKeyId and .stsToken.accessKeySecret and .stsToken.securityToken' \
+            <<<"$PAYLOAD" > /dev/null \
+            || { echo "::error::client_payload 缺少必要字段（bucket / uploadPrefix / stsToken.*）"; exit 1; }
+
+          OSS_BUCKET=$(jq -r '.bucket' <<<"$PAYLOAD")
+          OSS_PREFIX=$(jq -r '.uploadPrefix' <<<"$PAYLOAD")
+          STS_AK=$(jq -r '.stsToken.accessKeyId' <<<"$PAYLOAD")
+          STS_KS=$(jq -r '.stsToken.accessKeySecret' <<<"$PAYLOAD")
+          STS_TOKEN=$(jq -r '.stsToken.securityToken' <<<"$PAYLOAD")
+          EXPIRATION=$(jq -r '.stsToken.expiration // empty' <<<"$PAYLOAD")
+          TEST_SIZES=$(jq -r 'if (.sizes | length) > 0 then (.sizes | map(tostring) | join(" ")) else "10 100 695" end' <<<"$PAYLOAD")
+
+          # spec §10：凭证字段立即掩码，防任何意外输出泄露
+          echo "::add-mask::${STS_AK}"
+          echo "::add-mask::${STS_KS}"
+          echo "::add-mask::${STS_TOKEN}"
+
+          echo "bucket: ${OSS_BUCKET}"
+          echo "uploadPrefix: ${OSS_PREFIX}"
+          echo "测试梯度(MB): ${TEST_SIZES}"
+
+          # STS 时效自检（spec §7.3，防 runner 排队期间过期）
+          if [ -n "$EXPIRATION" ]; then
+            EXP_EPOCH=$(date -u -d "$EXPIRATION" +%s 2>/dev/null || echo 0)
+            NOW_EPOCH=$(date -u +%s)
+            if [ "$NOW_EPOCH" -ge "$EXP_EPOCH" ]; then
+              echo "::error::STS 凭证已过期（expiration=${EXPIRATION}），请重新触发"
+              exit 1
+            fi
+            echo "STS 剩余有效期: $(( (EXP_EPOCH - NOW_EPOCH) / 60 )) 分钟"
+          fi
+
+          # 传递给后续 step（值已 add-mask，意外打印也会被打码）
+          {
+            echo "OSS_BUCKET=${OSS_BUCKET}"
+            echo "OSS_PREFIX=${OSS_PREFIX}"
+            echo "STS_AK=${STS_AK}"
+            echo "STS_KS=${STS_KS}"
+            echo "STS_TOKEN=${STS_TOKEN}"
+            echo "TEST_SIZES=${TEST_SIZES}"
+          } >> "$GITHUB_ENV"
+
+      # ---------- spec 5.2 步骤4+5：生成梯度文件并逐梯度 PUT 测速 ----------
+      - name: 4. OSS PutObject 上传测速（仅 repository_dispatch）
+        if: github.event_name == 'repository_dispatch'
+        run: |
+          set -euo pipefail
+
+          PREFIX="${OSS_PREFIX%/}/"          # 保证恰好一个尾斜杠
+          OSS_HOST="oss-cn-shanghai.aliyuncs.com"
+          CURL_CONNECT_TIMEOUT=30            # TCP/TLS 建连超时（秒）
+          CURL_MAX_TIME=2400                 # 单次上传超时（秒）：0.3MB/s 慢链路传 695MB ≈ 39 分钟
+          read -ra SIZE_ARR <<< "$TEST_SIZES"
+
+          # spec 5.2 步骤4：先按梯度顺序生成全部测试文件（D4：扩展名固定 .mp4，内容为随机数据）
+          for SIZE in "${SIZE_ARR[@]}"; do
+            echo "生成 test_${SIZE}MB.mp4 ..."
+            dd if=/dev/urandom of="test_${SIZE}MB.mp4" bs=1M count="${SIZE}" status=none
+          done
+
+          {
+            echo "## OSS PutObject 上传测速结果"
+            echo ""
+            echo "| 梯度(MB) | HTTP | 上传速度(MB/s) | TCP(s) | TLS(s) | 总耗时(s) |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # spec 5.2 步骤5：逐梯度上传（先小后大，D5）
+          for SIZE in "${SIZE_ARR[@]}"; do
+            FILE="test_${SIZE}MB.mp4"
+            KEY="${PREFIX}speedtest/$(date -u +%Y%m%dT%H%M%SZ)_${SIZE}MB.mp4"
+            DATE_GMT=$(date -u '+%a, %d %b %Y %H:%M:%S GMT')
+            CT="application/octet-stream"
+
+            # OSS V1 签名，与 api/LingjiOssUpload.php 同规则（spec §6）
+            STRING_TO_SIGN=$(printf 'PUT\n\n%s\n%s\nx-oss-security-token:%s\n/%s/%s' \
+              "$CT" "$DATE_GMT" "$STS_TOKEN" "$OSS_BUCKET" "$KEY")
+            SIGNATURE=$(printf '%s' "$STRING_TO_SIGN" | openssl dgst -sha1 -hmac "$STS_KS" -binary | base64)
+
+            echo "--- [${SIZE}MB] 上传中: ${KEY} ---"
+            METRICS=$(curl -sS -X PUT -T "$FILE" \
+              --connect-timeout "$CURL_CONNECT_TIMEOUT" --max-time "$CURL_MAX_TIME" \
+              -H "Date: ${DATE_GMT}" \
+              -H "Content-Type: ${CT}" \
+              -H "x-oss-security-token: ${STS_TOKEN}" \
+              -H "Authorization: OSS ${STS_AK}:${SIGNATURE}" \
+              -o resp_body.txt \
+              -w '%{http_code} %{speed_upload} %{time_connect} %{time_appconnect} %{time_total}' \
+              "https://${OSS_BUCKET}.${OSS_HOST}/${KEY}") || true
+
+            HTTP_CODE=$(echo "${METRICS}" | awk '{print $1}')
+            SPEED_BPS=$(echo "${METRICS}" | awk '{print $2}')
+            T_CONNECT=$(echo "${METRICS}" | awk '{print $3}')
+            T_TLS=$(echo "${METRICS}" | awk '{print $4}')
+            T_TOTAL=$(echo "${METRICS}" | awk '{print $5}')
+            SPEED_MB=$(awk -v s="$SPEED_BPS" 'BEGIN { printf "%.2f", s / 1048576 }')
+
+            if [ "${HTTP_CODE}" = "200" ]; then
+              echo "    HTTP 200  速度 ${SPEED_MB} MB/s  TCP ${T_CONNECT}s  TLS ${T_TLS}s  总耗时 ${T_TOTAL}s"
+            else
+              echo "    HTTP ${HTTP_CODE:-000} 上传失败，响应体（前 2000 字节）："
+              head -c 2000 resp_body.txt || true
+              echo ""
+            fi
+            echo "| ${SIZE} | ${HTTP_CODE:-000} | ${SPEED_MB} | ${T_CONNECT} | ${T_TLS} | ${T_TOTAL} |" >> "$GITHUB_STEP_SUMMARY"
+
+            # spec D5：小梯度失败即停止更大梯度（凭证/签名类失败，大梯度必然同样失败，避免浪费时长）
+            if [ "${HTTP_CODE}" != "200" ]; then
+              echo "::error::梯度 ${SIZE}MB 上传失败（HTTP ${HTTP_CODE:-000}），按 spec D5 停止后续更大梯度"
+              exit 1
+            fi
+          done
+
+          echo ""
+          echo "全部梯度上传完成，结果已写入 job summary。"
